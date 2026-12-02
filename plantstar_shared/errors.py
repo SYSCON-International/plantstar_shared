@@ -6,6 +6,10 @@ class SocketConnectionError(Exception):
     pass
 
 
+class MessageReadTimeoutError(SocketConnectionError):
+    """A socket timed out after part of a message was read, so the stream is no longer aligned to a message boundary."""
+
+
 
 class SysconProgrammingError(Exception):
     pass
