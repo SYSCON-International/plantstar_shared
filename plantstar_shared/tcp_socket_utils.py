@@ -3,7 +3,7 @@ import struct
 
 from plantstar_shared.convert_bytes_to_object import convert_bytes_to_object
 from plantstar_shared.convert_object_to_bytes import convert_object_to_bytes
-from plantstar_shared.errors import MessageReadTimeoutError, SocketConnectionError, SysconProgrammingError
+from plantstar_shared.errors import MessageReadTimeoutError, MessageSendTimeoutError, SocketConnectionError, SysconProgrammingError
 
 SIZE_OF_UNSIGNED_INT_FOR_HUSKY = 2  # size of the integer value that precedes data coming from Husky OIs
 SIZE_OF_UNSIGNED_INT_STRUCT = 4  # size of the integer value that precedes data coming from most sockets (DeviceController, DCM, etc)
@@ -148,21 +148,38 @@ def get_bytes_from_socket(
     return data, number_of_bytes_to_read
 
 
-def send_message_on_socket(*, remote_socket, dumpsable_object):
+def send_message_on_socket(*, remote_socket, dumpsable_object, message_timeout_in_seconds=None):
     message_encoded_as_bytes = convert_object_to_bytes(dumpsable_object)
-    send_encoded_message_on_socket(remote_socket=remote_socket, encoded_message=message_encoded_as_bytes)
+    send_encoded_message_on_socket(remote_socket=remote_socket, encoded_message=message_encoded_as_bytes, message_timeout_in_seconds=message_timeout_in_seconds)
 
 
-def send_encoded_message_on_socket(*, remote_socket, encoded_message):
-    size_of_string = len(encoded_message)
-    encoded_message_with_size = struct.pack('>I', size_of_string) + encoded_message
+# A timeout before any byte is sent raises socket.timeout, so the caller can retry the same message on the same connection. A timeout after it raises
+#     MessageSendTimeoutError (a SocketConnectionError), because the receiver now holds part of a message and the stream must be reconnected.
+def send_encoded_message_on_socket(*, remote_socket, encoded_message, message_timeout_in_seconds=None):
+    encoded_message_with_size = struct.pack('>I', len(encoded_message)) + encoded_message
+    message_size = len(encoded_message_with_size)
+    waiting_timeout = remote_socket.gettimeout()
+    has_changed_timeout = False
+    bytes_sent = 0
 
-    bytes_sent = remote_socket.send(encoded_message_with_size)
+    try:
+        while bytes_sent < message_size:
+            try:
+                bytes_sent += remote_socket.send(encoded_message_with_size[bytes_sent:])
+            except socket.timeout:
+                if not bytes_sent:
+                    raise
 
-    while bytes_sent < size_of_string + SIZE_OF_UNSIGNED_INT_STRUCT:
-        remaining_encoded_message_to_send = encoded_message_with_size[bytes_sent:]
-        new_bytes_sent = remote_socket.send(remaining_encoded_message_to_send)
-        bytes_sent += new_bytes_sent
+                raise MessageSendTimeoutError(f"Timed out with {bytes_sent} of {message_size} bytes sent partway through a message")
+
+            should_change_timeout = message_timeout_in_seconds is not None and not has_changed_timeout
+
+            if should_change_timeout:
+                remote_socket.settimeout(message_timeout_in_seconds)
+                has_changed_timeout = True
+    finally:
+        if has_changed_timeout:
+            remote_socket.settimeout(waiting_timeout)
 
 
 def get_object_from_socket(
